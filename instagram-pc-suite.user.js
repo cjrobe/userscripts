@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram PC Suite
 // @namespace    https://instagram.com
-// @version      10.9
+// @version      10.10
 // @description  Combined: progress bar + no-loop + session seen counter (always on), and keyboard-driven PC mode (F) using Instagram's native post modal. Replaces both "Instagram PC Experience (Alt)" and the progress-bar/seen-counter script — run only this one.
 // @author       Emree.el on instagram (progress bar), jcunews (no-loop logic)
 // @match        *://*.instagram.com/*
@@ -293,11 +293,7 @@
       // captured reference would go stale and the bar would stop moving.
       video.addEventListener('timeupdate', () => {
         if (disableVideoLoop) video.loop = false;
-        const ind = video.parentElement &&
-          video.parentElement.querySelector('.igps-fill');
-        if (ind && video.duration) {
-          ind.style.width = ((video.currentTime / video.duration) * 100) + '%';
-        }
+        showProgress(video);
       });
     }
 
@@ -314,18 +310,22 @@
     const indicator = document.createElement('div');
     indicator.className = 'igps-fill';
     indicator.style.cssText = 'height:100%; width:0%; background:#ff0000;';
-    bar.appendChild(indicator);
+    const dot = document.createElement('div');
+    dot.className = 'igps-dot';
+    bar.append(indicator, dot);
 
     video.parentElement.style.position = 'relative';
     video.parentElement.appendChild(bar);
   }
 
-  // The video whose bar is at this point: the bottom 12px of its picture
-  // (Instagram's sound button starts at 14px), where it isn't clipped away.
+  // The video whose bar is at this point: the bottom 22px of its picture,
+  // where it isn't clipped away and no small button (sound, tags) sits.
   function barVideoAt(x, y, target) {
+    const button = target.closest('button, a[href], [role="button"]');
+    if (button && button.getBoundingClientRect().height < 60) return null;
     for (const v of document.querySelectorAll('video')) {
       const r = v.getBoundingClientRect();
-      if (x < r.left || x > r.right || y < r.bottom - 12 || y > r.bottom || !isFinite(v.duration)) continue;
+      if (x < r.left || x > r.right || y < r.bottom - 22 || y > r.bottom || !isFinite(v.duration)) continue;
       const post = v.closest('article') || v.parentElement;
       if (!post.contains(target)) continue; // something else lies over the post
       let clipped = false;
@@ -350,8 +350,12 @@
       seeking = e.button === 0 && e.target instanceof Element ? barVideoAt(e.clientX, e.clientY, e.target) : null;
       if (!seeking) return false;
       seekClick = true;
+      heatBar(seeking);
     } else if (e.type === 'pointermove') {
-      if (!seeking) return false;
+      if (!seeking) {
+        heatBar(e.target instanceof Element ? barVideoAt(e.clientX, e.clientY, e.target) : null);
+        return false;
+      }
     } else {
       const mine = !!seeking || seekClick;
       if (e.type === 'pointerup' || e.type === 'pointercancel') seeking = null;
@@ -370,12 +374,37 @@
     }, true);
   });
 
+  function showProgress(video) {
+    const bar = video.parentElement && video.parentElement.querySelector('.igps-progress-bar');
+    if (!bar || !video.duration) return;
+    const at = (video.currentTime / video.duration) * 100;
+    bar.querySelector('.igps-fill').style.width = at + '%';
+    bar.querySelector('.igps-dot').style.left = 'clamp(8px, ' + at + '%, calc(100% - 8px))';
+  }
+  const barStyle = document.createElement('style');
+  barStyle.textContent =
+    '.igps-dot { position:absolute; top:50%; width:16px; height:16px; margin:-8px 0 0 -8px; border-radius:50%;' +
+    ' background:#ff0000; box-shadow:0 0 3px rgba(0,0,0,0.6); transform:scale(0); transition:transform 0.12s ease; }' +
+    '.igps-hot .igps-dot { transform:scale(1); }' +
+    'html.igps-grab, html.igps-grab * { cursor:pointer !important; }';
+
+  // The bar under the mouse gets its dot, and keeps it while dragging.
+  let hotBar = null;
+  function heatBar(video) {
+    const bar = video && video.parentElement ? video.parentElement.querySelector('.igps-progress-bar') : null;
+    if (bar === hotBar) return;
+    if (hotBar) hotBar.classList.remove('igps-hot');
+    if (bar) bar.classList.add('igps-hot');
+    document.documentElement.classList.toggle('igps-grab', !!bar);
+    hotBar = bar;
+  }
+  document.addEventListener('mouseleave', () => { if (!seeking) heatBar(null); });
+
   function seekVideo(video, time) {
     if (!isFinite(video.duration)) return;
     const ended = video.ended;
     video.currentTime = Math.max(0, Math.min(video.duration - 0.05, time));
-    const fill = video.parentElement && video.parentElement.querySelector('.igps-fill');
-    if (fill) fill.style.width = ((video.currentTime / video.duration) * 100) + '%';
+    showProgress(video);
     if (ended) video.play().catch(() => {}); // it had stopped at the end, not been paused
   }
 
@@ -1438,11 +1467,12 @@
       updateTogglesPanel();
     }
 
-    // PC mode needs an open post, a feed, or a grid of posts. A post's own page
-    // (/p/..., /reel/..., with or without /c/<comment>) has none to move through.
+    // PC mode needs an open post, a feed, or a grid of posts (profile and its
+    // tabs, Explore, places, tags). A post's own page has none to move through.
+    const onPostPage = () => /^\/(?:[^\/]+\/)?(?:p|reel|tv)\/[^\/]+/.test(location.pathname);
     function canActivate() {
       if (getDialog()) return true;
-      if (/^\/(?:[^\/]+\/)?(?:p|reel|reels|tv|stories|direct)(?:\/|$)/.test(location.pathname)) return false;
+      if (onPostPage() || /^\/(?:stories|direct)(?:\/|$)/.test(location.pathname)) return false;
       return feedArticles().length > 0 ||
         !!document.querySelector('main a[href*="/p/"], main a[href*="/reel/"]');
     }
@@ -1451,6 +1481,18 @@
       if (prompt.style.display !== want) prompt.style.display = want;
     }
     setInterval(updatePrompt, 500);
+    const notice = prompt.cloneNode();
+    notice.id = 'igpc-notice';
+    notice.style.opacity = '1';
+    notice.style.display = 'none';
+    document.body.appendChild(notice);
+    let noticeTimer = null;
+    function showNotice() {
+      notice.textContent = 'PC mode not available ' + (onPostPage() ? 'on individual posts' : 'here');
+      notice.style.display = '';
+      clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => { notice.style.display = 'none'; }, 2500);
+    }
 
     // --- Activate / Deactivate ---
     async function activate() {
@@ -1606,7 +1648,7 @@
       const keyLower = e.key.toLowerCase();
 
       if (keyLower === KEY_ACTIVATE) {
-        if (!pcActive && !canActivate()) return;
+        if (!pcActive && !canActivate()) { showNotice(); return; }
         e.preventDefault();
         e.stopImmediatePropagation();
         if (pcActive) deactivate(); else activate();
@@ -1679,7 +1721,7 @@
   // BOOT
   // ============================================================
   function init() {
-    document.head.appendChild(commentsStyle);
+    document.head.append(commentsStyle, barStyle);
 
     // Debounced: Instagram mutates the DOM constantly (and so do our own
     // badge/HUD writes) — coalesce bursts into one sweep 150ms later instead
