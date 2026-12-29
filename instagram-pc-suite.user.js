@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         Instagram PC Suite
 // @namespace    https://instagram.com
-// @version      10.1
+// @version      10.9
 // @description  Combined: progress bar + no-loop + session seen counter (always on), and keyboard-driven PC mode (F) using Instagram's native post modal. Replaces both "Instagram PC Experience (Alt)" and the progress-bar/seen-counter script — run only this one.
 // @author       Emree.el on instagram (progress bar), jcunews (no-loop logic)
 // @match        *://*.instagram.com/*
 // @grant        none
+// @updateURL    https://raw.githubusercontent.com/cjrobe/userscripts/main/instagram-pc-suite.user.js
+// @downloadURL  https://raw.githubusercontent.com/cjrobe/userscripts/main/instagram-pc-suite.user.js
 // @run-at       document-start
 // @license      MIT
 // ==/UserScript==
@@ -70,6 +72,15 @@
         if (pcKeyHandler) pcKeyHandler(e);
       } else if (pcKeySwallow && pcKeySwallow(e)) {
         e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }, true);
+  });
+  let pcClickGuard = null;  // returns true if PC mode eats this mouse event
+  ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach((type) => {
+    window.addEventListener(type, (e) => {
+      if (pcClickGuard && pcClickGuard(e)) {
+        if (type === 'click') e.preventDefault();
         e.stopImmediatePropagation();
       }
     }, true);
@@ -283,7 +294,7 @@
       video.addEventListener('timeupdate', () => {
         if (disableVideoLoop) video.loop = false;
         const ind = video.parentElement &&
-          video.parentElement.querySelector('.igps-progress-bar > div');
+          video.parentElement.querySelector('.igps-fill');
         if (ind && video.duration) {
           ind.style.width = ((video.currentTime / video.duration) * 100) + '%';
         }
@@ -295,21 +306,77 @@
 
     const bar = document.createElement('div');
     bar.className = 'igps-progress-bar';
+    // Only to look at: Instagram's own layer lies over it, so seeking is
+    // handled at the window (seekAt below).
     bar.style.cssText =
       'position:absolute; bottom:5px; left:0; width:100%; height:5px; ' +
-      'background:rgba(0,0,0,0.5); cursor:pointer; z-index:9999;';
-
+      'background:rgba(0,0,0,0.5); pointer-events:none; z-index:9999;';
     const indicator = document.createElement('div');
+    indicator.className = 'igps-fill';
     indicator.style.cssText = 'height:100%; width:0%; background:#ff0000;';
     bar.appendChild(indicator);
 
     video.parentElement.style.position = 'relative';
     video.parentElement.appendChild(bar);
+  }
 
-    bar.addEventListener('click', (e) => {
-      const rect = bar.getBoundingClientRect();
-      video.currentTime = video.duration * ((e.clientX - rect.left) / rect.width);
-    });
+  // The video whose bar is at this point: the bottom 12px of its picture
+  // (Instagram's sound button starts at 14px), where it isn't clipped away.
+  function barVideoAt(x, y, target) {
+    for (const v of document.querySelectorAll('video')) {
+      const r = v.getBoundingClientRect();
+      if (x < r.left || x > r.right || y < r.bottom - 12 || y > r.bottom || !isFinite(v.duration)) continue;
+      const post = v.closest('article') || v.parentElement;
+      if (!post.contains(target)) continue; // something else lies over the post
+      let clipped = false;
+      for (let p = v.parentElement; p && p !== post && !clipped; p = p.parentElement) {
+        const cs = getComputedStyle(p);
+        if (!/hidden|clip|scroll|auto/.test(cs.overflowX + ' ' + cs.overflowY)) continue;
+        const q = p.getBoundingClientRect();
+        clipped = x < q.left || x > q.right || y < q.top || y > q.bottom;
+      }
+      if (!clipped) return v;
+    }
+    return null;
+  }
+
+  // Click or drag along the bar to seek. The whole gesture is kept from
+  // Instagram, whose layer would take it as play/pause.
+  let seeking = null;
+  let seekClick = false;
+  function seekAt(e) {
+    if (e.type === 'pointerdown') {
+      seekClick = false;
+      seeking = e.button === 0 && e.target instanceof Element ? barVideoAt(e.clientX, e.clientY, e.target) : null;
+      if (!seeking) return false;
+      seekClick = true;
+    } else if (e.type === 'pointermove') {
+      if (!seeking) return false;
+    } else {
+      const mine = !!seeking || seekClick;
+      if (e.type === 'pointerup' || e.type === 'pointercancel') seeking = null;
+      if (e.type === 'click') seekClick = false;
+      return mine;
+    }
+    const r = seeking.getBoundingClientRect();
+    seekVideo(seeking, seeking.duration * ((e.clientX - r.left) / r.width));
+    return true;
+  }
+  ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'click'].forEach((type) => {
+    window.addEventListener(type, (e) => {
+      if (!seekAt(e)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }, true);
+  });
+
+  function seekVideo(video, time) {
+    if (!isFinite(video.duration)) return;
+    const ended = video.ended;
+    video.currentTime = Math.max(0, Math.min(video.duration - 0.05, time));
+    const fill = video.parentElement && video.parentElement.querySelector('.igps-fill');
+    if (fill) fill.style.width = ((video.currentTime / video.duration) * 100) + '%';
+    if (ended) video.play().catch(() => {}); // it had stopped at the end, not been paused
   }
 
   // ============================================================
@@ -475,11 +542,11 @@
     // freeze completely offset (observed live on carousel posts). Clip each
     // candidate against its nearest overflow-clipping ancestor (the carousel
     // viewport) and the window, then take the largest visible area.
-    function pickMainMedia(dialog) {
+    function pickMainMedia(dialog, sel = 'video, img[src]') {
       const art = dialog.querySelector('article');
       if (!art) return null;
       let best = null, bestArea = 0;
-      art.querySelectorAll('video, img[src]').forEach(el => {
+      art.querySelectorAll(sel).forEach(el => {
         const er = el.getBoundingClientRect();
         let r = { left: er.left, right: er.right, top: er.top, bottom: er.bottom };
         let p = el.parentElement;
@@ -668,6 +735,86 @@
       });
     }
 
+    function shownMedia() {
+      const d = getDialog();
+      return d ? pickMainMedia(d) : null;
+    }
+    function shownMediaSrc() {
+      const m = shownMedia();
+      return m ? m.currentSrc || m.src || '' : '';
+    }
+    // The picture on screen, copied exactly where it is: every large layer of
+    // it (Instagram stacks two for some photos), clipped as the carousel clips.
+    async function holdPicture() {
+      const layer = document.createElement('div');
+      layer.id = 'igpc-hold';
+      layer.style.cssText = 'position:fixed;inset:0;z-index:10;pointer-events:none;';
+      const d = getDialog();
+      const art = d && d.querySelector('article');
+      const decoding = [];
+      (art ? art.querySelectorAll('img, video') : []).forEach(el => {
+        const r = el.getBoundingClientRect();
+        if (r.width * r.height < 10000) return;
+        let l = Math.max(0, r.left), t = Math.max(0, r.top);
+        let rt = Math.min(innerWidth, r.right), b = Math.min(innerHeight, r.bottom);
+        for (let p = el.parentElement; p && p !== art; p = p.parentElement) {
+          const cs = getComputedStyle(p);
+          if (!/hidden|clip|scroll|auto/.test(cs.overflowX + ' ' + cs.overflowY)) continue;
+          const q = p.getBoundingClientRect();
+          l = Math.max(l, q.left); t = Math.max(t, q.top);
+          rt = Math.min(rt, q.right); b = Math.min(b, q.bottom);
+        }
+        if (rt - l < 1 || b - t < 1) return;
+        let copy;
+        if (el.tagName === 'VIDEO') {
+          if (!el.videoWidth) return;
+          copy = document.createElement('canvas');
+          copy.width = el.videoWidth;
+          copy.height = el.videoHeight;
+          try { copy.getContext('2d').drawImage(el, 0, 0); } catch (e) { return; }
+        } else {
+          copy = document.createElement('img');
+          copy.src = el.currentSrc || el.src;
+          decoding.push(copy.decode().catch(() => {}));
+        }
+        const cs = getComputedStyle(el);
+        copy.style.cssText = 'position:absolute;max-width:none;left:' + (r.left - l) + 'px;top:' + (r.top - t) +
+          'px;width:' + r.width + 'px;height:' + r.height + 'px;object-fit:' + cs.objectFit +
+          ';object-position:' + cs.objectPosition + ';filter:' + cs.filter + ';opacity:' + cs.opacity + ';';
+        const box = document.createElement('div');
+        box.style.cssText = 'position:absolute;overflow:hidden;left:' + l + 'px;top:' + t +
+          'px;width:' + (rt - l) + 'px;height:' + (b - t) + 'px;';
+        box.appendChild(copy);
+        layer.appendChild(box);
+      });
+      await Promise.race([Promise.all(decoding), delay(100)]);
+      document.body.appendChild(layer);
+      return layer;
+    }
+    // Profile arrows swap the post inside the open modal. A post that isn't
+    // loaded yet shows a preview picture, then the full one, and gray shapes
+    // in the text column (measured live): resolves once all of that has
+    // settled for a few frames, or on timeout.
+    function waitForNewPost(oldSrc, timeout = 2000) {
+      return new Promise((resolve) => {
+        const t0 = performance.now();
+        let steady = 0;
+        const check = () => {
+          const d = getDialog();
+          const m = shownMedia();
+          const src = m ? m.currentSrc || m.src || '' : '';
+          const loading = !d || [...d.querySelectorAll('article [role="progressbar"], article [data-visualcompletion="loading-state"]')]
+            .some(e => e.getClientRects().length);
+          const ready = src && src !== oldSrc && !loading &&
+            (m.tagName === 'VIDEO' ? m.readyState >= 2 : m.complete && m.naturalWidth > 0);
+          steady = ready ? steady + 1 : 0;
+          if (steady >= 5 || performance.now() - t0 > timeout) { resolve(!!ready); return; }
+          if (document.hidden) setTimeout(check, 20); else requestAnimationFrame(check);
+        };
+        check();
+      });
+    }
+
     // --- Prompt + HUD panels ---
     const prompt = document.createElement('div');
     prompt.id = 'igpc-prompt';
@@ -689,7 +836,7 @@
     controlsPanel.style.cssText = panelCSS + 'top:70px;';
     controlsPanel.innerHTML =
       `<div style="font-weight:bold;margin-bottom:2px;opacity:0.6;font-size:10px;">CONTROLS</div>` +
-      `<div><b>${KEY_ACTIVATE.toUpperCase()}</b> exit</div>` +
+      `<div><b>${KEY_ACTIVATE.toUpperCase()}</b> / <b>Esc</b> exit</div>` +
       `<div><b>${KEY_PREV.toUpperCase()}</b> prev post</div>` +
       `<div><b>${KEY_NEXT.toUpperCase()}</b> next post</div>` +
       `<div><b>${KEY_LIKE.toUpperCase()}</b> like</div>` +
@@ -699,6 +846,7 @@
       `<div><b>${KEY_GALLERY_BACK.toUpperCase()}</b> gallery prev</div>` +
       `<div><b>${KEY_GALLERY_FWD.toUpperCase()}</b> gallery next</div>` +
       `<div><b>${KEY_PLAYPAUSE.toUpperCase()}</b> play/pause</div>` +
+      `<div><b>←</b> / <b>→</b> seek</div>` +
       `<div><b>${KEY_HIDE.toUpperCase()}</b> hide controls</div>`;
     document.body.appendChild(controlsPanel);
 
@@ -873,13 +1021,41 @@
       });
     }
 
-    // --- Open a specific article in the modal ---
-    async function openArticle(article) {
-      const btn = getCommentButton(article);
-      if (!btn) return false;
+    // Only the video on screen plays: a carousel keeps its other slides'
+    // videos mounted, and playing them all is heard once sound is on.
+    let shownVideo = null;
+    function syncVideos(force) {
+      const d = getDialog();
+      if (!d) { shownVideo = null; return; }
+      const v = pickMainMedia(d, 'video');
+      if (!force && v === shownVideo) return;
+      shownVideo = v;
+      d.querySelectorAll('video').forEach(o => {
+        o.loop = false;
+        o.muted = isMuted;
+        if (o !== v) o.pause();
+      });
+      if (v && !v.ended && !v.dataset.igpcUserPaused) v.play().catch(() => {});
+    }
 
+    // --- Open a specific article in the modal ---
+    // A post with comments turned off has no Comment button, so it can't open
+    // in the modal. A post that is still loading has none of its buttons yet.
+    async function readyCommentButton(article) {
       article.scrollIntoView({ behavior: 'smooth', block: 'center' });
       await delay(500);
+      for (let i = 0; i < 15; i++) {
+        const btn = getCommentButton(article);
+        if (btn) return btn;
+        if (article.querySelector('svg[aria-label="Like"], svg[aria-label="Unlike"]')) return null;
+        await delay(100);
+      }
+      return null;
+    }
+
+    async function openArticle(article, readyBtn) {
+      const btn = readyBtn || await readyCommentButton(article);
+      if (!btn) return false;
 
       btn.click();
       const opened = await waitForDialog();
@@ -888,14 +1064,7 @@
         markCommentsContainer();
         await delay(200);
         markCommentsContainer();
-        const dialog2 = getDialog();
-        if (dialog2) {
-          dialog2.querySelectorAll('video').forEach(v => {
-            v.loop = false;
-            v.muted = isMuted;
-            v.play();
-          });
-        }
+        syncVideos(true);
       }
       return opened;
     }
@@ -907,17 +1076,26 @@
     // Carousel arrows live inside the article, so containment disambiguates.
     function postNavArrow(direction) {
       const dialog = getDialog();
-      if (!dialog) return null;
-      const article = dialog.querySelector('article');
-      const sel = direction === 'next'
-        ? 'svg[aria-label="Next"], button[aria-label="Next"]'
-        : 'svg[aria-label="Go back"], svg[aria-label="Go Back"], ' +
-          'button[aria-label="Go back"], button[aria-label="Go Back"]';
-      const el = [...dialog.querySelectorAll(sel)].find(x => !article || !article.contains(x));
-      if (!el) return null;
-      return el.tagName.toLowerCase() === 'svg'
-        ? (el.closest('button, [role="button"]') || el.parentElement)
-        : el;
+      const article = dialog && dialog.querySelector('article');
+      if (!article) return null;
+      const next = direction === 'next';
+      const clickable = el => el.closest('button, a[href], [role="button"]') || el.parentElement;
+      const labelled = [...document.querySelectorAll('svg[aria-label], button[aria-label], [role="button"][aria-label]')]
+        // the arrows may sit beside the dialog; page content and posts never count
+        .filter(x => dialog.contains(x) ? !article.contains(x) : !x.closest('article, main, nav, header, [role="dialog"]'));
+      const names = next ? /^next( post)?$/i : /^(go back|previous( post)?)$/i;
+      const el = labelled.find(x => names.test(x.getAttribute('aria-label')));
+      if (el) return el.tagName.toLowerCase() === 'svg' ? clickable(el) : el;
+      // Instagram renamed the label: take the icon beside the post, mid-height
+      const a = article.getBoundingClientRect();
+      const icon = [...dialog.querySelectorAll('svg')].find(x => {
+        if (article.contains(x) || /close|more/i.test(x.getAttribute('aria-label') || '')) return false;
+        const r = x.getBoundingClientRect();
+        const y = r.top + r.height / 2;
+        return r.width > 0 && y > innerHeight * 0.3 && y < innerHeight * 0.7 &&
+          (next ? r.left >= a.right : r.right <= a.left);
+      });
+      return icon ? clickable(icon) : null;
     }
 
     // Adopt whatever post modal is currently open: tag comments, apply mute,
@@ -928,7 +1106,7 @@
       const art = d && d.querySelector('article');
       if (!art) return false;
       markCommentsContainer();
-      d.querySelectorAll('video').forEach(v => { v.loop = false; v.muted = isMuted; v.play(); });
+      syncVideos(true);
       const code = markSeen(art);
       if (code) { pcPostNumber = sessionNums.get(code); currentCode = code; }
       updateHud();
@@ -948,22 +1126,67 @@
       if (cur) await openArticle(cur);
     }
 
+    // The post before or after `from`, loading more of the feed when needed.
+    async function findTarget(from, direction) {
+      const target = getAdjacentArticle(from, direction);
+      if (target || direction !== 'next') return target;
+      const beforeCodes = new Set(feedArticles().map(articleCode).filter(Boolean));
+      const last = feedArticles().pop();
+      if (last) {
+        last.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        await delay(400);
+        window.scrollBy(0, 800);
+        await delay(300);
+        window.scrollBy(0, 800);
+      }
+      return waitForNewArticle(beforeCodes);
+    }
+
     async function navigate(direction) {
       if (transitioning) return;
       transitioning = true;
+      clearTimeout(actionTimer); // a like/save check never outlives its post
 
       // Profile-style modal: use Instagram's native between-post arrows —
       // the modal stays open, no close/scroll/reopen dance needed.
-      const arrow = postNavArrow(direction);
-      if (arrow) {
-        arrow.click();
-        await delay(700);
-        adoptCurrentDialog();
-        transitioning = false;
-        return;
-      }
-
       try {
+        let arrow = postNavArrow(direction);
+        if (!arrow && getDialog() && !feedArticles().length) {
+          // Profile: no feed behind the post, so closing it would end PC mode.
+          // With no arrow this is the first or last post: stay on it.
+          await delay(400);
+          arrow = postNavArrow(direction);
+          if (!arrow) return;
+        }
+        if (arrow) {
+          const oldMedia = shownMediaSrc();
+          if (immersiveOn) {
+            // The feed's freeze and fade, over the post only: the arrows and
+            // Close sit beside it and stay put.
+            const r = getDialog().querySelector('article').getBoundingClientRect();
+            const raised = raiseFreezeFrame();
+            if (freezeEl) {
+              freezeEl.style.clipPath = 'inset(' + Math.max(0, r.top) + 'px ' + Math.max(0, innerWidth - r.right) +
+                'px ' + Math.max(0, innerHeight - r.bottom) + 'px ' + Math.max(0, r.left) + 'px)';
+            }
+            await raised;
+            arrow.click();
+            await waitForNewPost(oldMedia);
+            adoptCurrentDialog();
+            return; // the finally below fades the freeze away
+          }
+          // Without the curtain: hold just the picture, in place, and cut.
+          const held = await holdPicture();
+          try {
+            arrow.click();
+            await waitForNewPost(oldMedia);
+          } finally {
+            held.remove();
+          }
+          adoptCurrentDialog();
+          return;
+        }
+
         if (getDialog()) {
           // Hold the outgoing post on screen while the next one loads —
           // awaited so the snapshot is painted before the modal closes
@@ -973,26 +1196,19 @@
           await delay(100);
         }
 
-        let target = getAdjacentArticle(resolveCurrentArticle(), direction);
-
-        if (!target && direction === 'next') {
-          const beforeCodes = new Set(feedArticles().map(articleCode).filter(Boolean));
-          const last = feedArticles().pop();
-          if (last) {
-            last.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            await delay(400);
-            window.scrollBy(0, 800);
-            await delay(300);
-            window.scrollBy(0, 800);
-          }
-          target = await waitForNewArticle(beforeCodes);
-          if (!target) {
-            await reopenCurrent();
-            return;
-          }
+        // Posts with comments off can't open in the modal: go on to the next.
+        let from = resolveCurrentArticle();
+        let target = null;
+        let btn = null;
+        for (let i = 0; i < 10 && !btn; i++) {
+          target = await findTarget(from, direction);
+          if (!pcActive) return;
+          if (!target) break;
+          btn = await readyCommentButton(target);
+          if (!pcActive) return;
+          from = target;
         }
-
-        if (!target) {
+        if (!btn) {
           await reopenCurrent();
           return;
         }
@@ -1003,7 +1219,7 @@
         pcPostNumber = code ? sessionNums.get(code) : pcPostNumber + (direction === 'next' ? 1 : -1);
         updateHud();
 
-        await openArticle(currentArticle);
+        await openArticle(target, btn);
         // Reveal only once the incoming post's media is actually displayable
         await waitForDialogMedia();
       } finally {
@@ -1026,18 +1242,25 @@
 
     // Click the action, then verify the aria-label flipped within 800ms and
     // retry once if the click was swallowed. Dialog-only: document scope
-    // would hit the WRONG post's button.
+    // would hit the WRONG post's button. The retry is dropped when the post
+    // changed or another like/save was pressed in the meantime.
+    let actionTimer = null;
+    function openPostKey() {
+      const d = getDialog();
+      return d ? location.pathname + '|' + articleCode(d.querySelector('article')) : null;
+    }
     function toggleAction(selector) {
       const dialog = getDialog();
       if (!dialog) return;
       const svg = findMainActionSvg(dialog, selector);
       if (!svg) return;
       const before = svg.getAttribute('aria-label');
+      const post = openPostKey();
+      clearTimeout(actionTimer);
       (svg.closest('button, [role="button"]') || svg.parentElement).click();
-      setTimeout(() => {
-        const d2 = getDialog();
-        if (!d2) return;
-        const now = findMainActionSvg(d2, selector);
+      actionTimer = setTimeout(() => {
+        if (!pcActive || transitioning || openPostKey() !== post) return;
+        const now = findMainActionSvg(getDialog(), selector);
         if (now && now.getAttribute('aria-label') === before) {
           (now.closest('button, [role="button"]') || now.parentElement).click();
         }
@@ -1117,19 +1340,46 @@
       btn.click();
     }
 
-    function markCommentsContainer() {
-      var dialog = getDialog();
-      if (!dialog) return;
-      var article = dialog.querySelector('article');
-      if (!article) return;
-      var uls = article.querySelectorAll('ul');
-      for (var i = 0; i < uls.length; i++) {
-        var firstChild = uls[i].children[0];
-        if (firstChild && firstChild.getAttribute('role') === 'button' && firstChild.querySelector('li')) {
-          uls[i].setAttribute('data-igpc', 'comments-list');
-          break;
-        }
+    // Rows link their author's profile first; comment rows also link to
+    // /p/CODE/c/COMMENT_ID/, which a caption doesn't.
+    function rowAuthor(el) {
+      for (const a of el ? el.querySelectorAll('a[href]') : []) {
+        const m = (a.getAttribute('href') || '').match(/^\/([a-zA-Z0-9._]+)\/?$/);
+        if (m && !NON_PROFILE_ROUTES.includes(m[1])) return m[1];
       }
+      return null;
+    }
+    function isCaptionRow(row, article) {
+      if (!row || row.getAttribute('role') !== 'button' || !row.querySelector('li')) return false;
+      if (!row.querySelector('a[href*="/c/"]')) return true;
+      const author = rowAuthor(row);
+      return !!author && author === rowAuthor(article.querySelector('header'));
+    }
+
+    // comments-list: first row is the caption and stays visible.
+    // comments-only: the post has no caption, so every row is a comment.
+    function markCommentsContainer() {
+      const dialog = getDialog();
+      const article = dialog && dialog.querySelector('article');
+      if (!article) return;
+      const uls = [...article.querySelectorAll('ul')];
+      const marks = new Map();
+      const captioned = uls.find(ul => isCaptionRow(ul.children[0], article));
+      if (captioned) {
+        marks.set(captioned, 'comments-list');
+      } else {
+        uls.forEach(ul => {
+          const outer = ul.parentElement.closest('ul');
+          if (outer && article.contains(outer)) return;
+          if (ul.querySelector('a[href*="/c/"]')) marks.set(ul, 'comments-only');
+        });
+      }
+      uls.forEach(ul => {
+        const want = marks.get(ul) || null;
+        if (ul.getAttribute('data-igpc') === want) return;
+        if (want) ul.setAttribute('data-igpc', want);
+        else ul.removeAttribute('data-igpc');
+      });
     }
 
     function updateCommentsCSS() {
@@ -1137,6 +1387,7 @@
         commentsStyle.textContent =
           'div[role="dialog"] [data-igpc="comments-list"] > div:not(:first-child) { display: none !important; }' +
           'div[role="dialog"] [data-igpc="comments-list"] > ul { display: none !important; }' +
+          'div[role="dialog"] [data-igpc="comments-only"] > * { display: none !important; }' +
           'div[role="dialog"] article form { display: none !important; }';
       } else {
         commentsStyle.textContent = '';
@@ -1154,8 +1405,7 @@
 
     function togglePlayPause() {
       const dialog = getDialog();
-      const scope = dialog || document;
-      const video = scope.querySelector('video');
+      const video = dialog && pickMainMedia(dialog, 'video');
       if (!video) return;
       if (video.ended) {                       // replay from start
         delete video.dataset.igpcUserPaused;
@@ -1170,6 +1420,15 @@
       }
     }
 
+    // Left / right arrows skip within the video on screen. On a photo they
+    // stay Instagram's own (previous / next post).
+    const SEEK_KEYS = { arrowleft: -5, arrowright: 5 };
+    function shownPcVideo() {
+      const d = getDialog();
+      const m = d && pickMainMedia(d, 'video');
+      return m && isFinite(m.duration) ? m : null;
+    }
+
     function toggleMute() {
       isMuted = !isMuted;
       savePrefs();
@@ -1178,6 +1437,20 @@
       scope.querySelectorAll('video').forEach(v => { v.muted = isMuted; });
       updateTogglesPanel();
     }
+
+    // PC mode needs an open post, a feed, or a grid of posts. A post's own page
+    // (/p/..., /reel/..., with or without /c/<comment>) has none to move through.
+    function canActivate() {
+      if (getDialog()) return true;
+      if (/^\/(?:[^\/]+\/)?(?:p|reel|reels|tv|stories|direct)(?:\/|$)/.test(location.pathname)) return false;
+      return feedArticles().length > 0 ||
+        !!document.querySelector('main a[href*="/p/"], main a[href*="/reel/"]');
+    }
+    function updatePrompt() {
+      const want = pcActive ? (controlsHidden ? 'none' : '') : (canActivate() ? '' : 'none');
+      if (prompt.style.display !== want) prompt.style.display = want;
+    }
+    setInterval(updatePrompt, 500);
 
     // --- Activate / Deactivate ---
     async function activate() {
@@ -1190,27 +1463,42 @@
       updateCommentsCSS(); // apply the default comments state immediately
       updateCurtain();     // raise the immersive curtain + counter visibility
 
-      markerInterval = setInterval(markCommentsContainer, 500);
+      markerInterval = setInterval(() => { markCommentsContainer(); syncVideos(false); }, 500);
       pcPostNumber = 1;
 
       // A post modal is already open (feed or profile) — adopt it as-is.
       if (getDialog()) {
+        // Opened from a profile (it has post arrows): name that profile
+        if (postNavArrow('next') || postNavArrow('prev')) {
+          const who = rowAuthor(getDialog().querySelector('article header'));
+          if (who) { curtainLabelText = 'Profile: ' + who; updateCurtain(); }
+        }
         adoptCurrentDialog();
         return;
       }
 
-      currentArticle = findNearestArticle();
-      currentCode = articleCode(currentArticle);
-
-      if (currentArticle) {
-        // Feed: open the nearest post's modal
-        const code = markSeen(currentArticle);
-        if (code) pcPostNumber = sessionNums.get(code);
-        updateHud();
-
+      let start = findNearestArticle();
+      if (start) {
+        // Feed: open the nearest post's modal, or the next one that can open
         transitioning = true;
-        await openArticle(currentArticle);
-        transitioning = false;
+        try {
+          let btn = await readyCommentButton(start);
+          for (let i = 0; i < 10 && !btn && pcActive; i++) {
+            start = await findTarget(start, 'next');
+            if (!start) break;
+            btn = await readyCommentButton(start);
+          }
+          if (!pcActive) return;
+          if (!btn) { deactivate(); return; }
+          currentArticle = start;
+          currentCode = articleCode(start);
+          const code = markSeen(start);
+          if (code) pcPostNumber = sessionNums.get(code);
+          updateHud();
+          await openArticle(start, btn);
+        } finally {
+          transitioning = false;
+        }
       } else {
         // Profile page: no <article> elements, just a tile grid — open the
         // first post to start, then J/K ride the native modal arrows.
@@ -1218,9 +1506,12 @@
         if (tile) {
           transitioning = true;
           tile.click();
-          await waitForDialog();
-          adoptCurrentDialog();
+          const opened = await waitForDialog();
           transitioning = false;
+          if (!pcActive) return;
+          if (opened) adoptCurrentDialog(); else deactivate(); // never a blank curtain
+        } else {
+          deactivate();
         }
       }
     }
@@ -1228,8 +1519,10 @@
     function deactivate() {
       pcActive = false;
       if (markerInterval) { clearInterval(markerInterval); markerInterval = null; }
+      clearTimeout(actionTimer);
+      shownVideo = null;
       prompt.innerHTML = `Press <b>${KEY_ACTIVATE.toUpperCase()}</b> for PC mode`;
-      prompt.style.display = '';
+      updatePrompt();
       applyControlsVisibility();             // pcActive false -> hides all panels + hint
       // Preferences persist — only the visual side-effects are withdrawn.
       commentsStyle.textContent = '';        // never leave hide-rules active outside PC mode
@@ -1242,6 +1535,7 @@
     // re-renders can blink the dialog out for a frame) ---
     let dialogGoneTimer = null;
     const dialogObserver = new MutationObserver(() => {
+      if (pcActive) markCommentsContainer(); // runs before paint: no flash
       if (pcActive && !transitioning && !getDialog()) {
         if (!dialogGoneTimer) {
           dialogGoneTimer = setTimeout(() => {
@@ -1269,9 +1563,39 @@
       if (tag === 'input' || tag === 'textarea' || e.target.isContentEditable) return false;
       if (e.ctrlKey || e.metaKey || e.altKey) return false;
       const k = e.key.toLowerCase();
-      if (k === KEY_ACTIVATE) return true;
+      if (k === KEY_ACTIVATE) return pcActive || canActivate();
       if (!pcActive) return false;
-      return e.key === 'Escape' || OWNED_KEYS.includes(k);
+      return OWNED_KEYS.includes(k) || (k in SEEK_KEYS && !!shownPcVideo());
+    };
+
+    // Instagram closes the post on a click anywhere around it, and our panels
+    // let clicks through, so a stray click used to end PC mode. Real buttons
+    // (Close, arrows) and any sheet open over the post keep working.
+    // A share sheet, menu or similar open over the post
+    function sheetOpen(article) {
+      return [...document.querySelectorAll('div[role="dialog"]')].some(d =>
+        !d.contains(article) && d.getClientRects().length);
+    }
+    pcClickGuard = (e) => {
+      if (!e.isTrusted) return false; // the mod's own clicks (post arrows, Close)
+      if (!pcActive || e.button !== 0 || !(e.target instanceof Element)) return false;
+      const dialog = getDialog();
+      const article = dialog && dialog.querySelector('article');
+      if (!article) return false;
+      if (sheetOpen(article)) return false;
+
+      if (article.contains(e.target)) {
+        // The post's own date opens the full page, which ends PC mode too:
+        // open it in a new tab.
+        const link = e.target.closest('a[href]');
+        if (!link || !link.querySelector('time') || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+        if (!/^\/(?:[^\/]+\/)?(?:p|reel)\/[^\/]+\/?$/.test(link.getAttribute('href'))) return false;
+        if (e.type === 'click') window.open(link.href, '_blank', 'noopener');
+        return true;
+      }
+      const control = e.target.closest('button, a[href], [role="button"]');
+      return !(control && !control.contains(article) &&
+        (control.querySelector('svg, img') || control.textContent.trim()));
     };
 
     pcKeyHandler = (e) => {
@@ -1282,6 +1606,7 @@
       const keyLower = e.key.toLowerCase();
 
       if (keyLower === KEY_ACTIVATE) {
+        if (!pcActive && !canActivate()) return;
         e.preventDefault();
         e.stopImmediatePropagation();
         if (pcActive) deactivate(); else activate();
@@ -1291,8 +1616,19 @@
       if (!pcActive) return;
 
       if (e.key === 'Escape') {
+        const d = getDialog();
+        if (d && sheetOpen(d.querySelector('article'))) return; // closes the sheet first
         e.preventDefault();
         e.stopImmediatePropagation();
+        deactivate();
+        return;
+      }
+
+      if (keyLower in SEEK_KEYS) {
+        const v = shownPcVideo();
+        if (!v) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        seekVideo(v, v.currentTime + SEEK_KEYS[keyLower]);
         return;
       }
 
